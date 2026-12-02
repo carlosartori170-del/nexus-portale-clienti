@@ -1,0 +1,36 @@
+do $claims$ begin perform set_config('request.jwt.claim.sub',(select user_id::text from public.portal_admins order by user_id limit 1),true);end $claims$;
+set local role authenticated;
+do $test$
+declare a uuid;b uuid;c uuid;crm_id uuid;w public.web_leads%rowtype;orig public.crm_leads%rowtype;claim text;failed boolean;
+begin
+ claim:=current_setting('request.jwt.claim.sub');
+ insert into public.web_leads(nome,email,telefono) values('TEST WEB SQL','test-web-sql@example.invalid','+393330000000') returning id into a;
+ insert into public.web_leads(nome,email,telefono) values('TEST WEB DUP','TEST-WEB-SQL@example.invalid','+393330000001') returning id into b;
+ assert (select duplicato_di=a from public.web_leads where id=b),'Email duplicate not linked';
+ insert into public.web_leads(nome,email,telefono) values('TEST WEB PHONE','other-test@example.invalid','+393330000000') returning id into c;
+ assert (select duplicato_di=a from public.web_leads where id=c),'Phone duplicate not linked';
+ assert exists(select 1 from public.web_lead_attivita where lead_id=a and tipo='ricezione');
+ update public.web_leads set stato='qualificato' where id=a;
+ assert exists(select 1 from public.web_lead_attivita where lead_id=a and tipo='cambio_stato' and stato_da='nuovo' and stato_a='qualificato');
+ failed:=false;begin update public.web_leads set stato='perso' where id=a;exception when check_violation then failed:=true;end;assert failed,'Lost reason not enforced';
+ update public.web_leads set stato='perso',motivo_perso='prezzo' where id=a;
+ insert into public.crm_leads(slug,azienda,settore,stato,note,messaggio_linkedin,updated_by) values('test-web-crm-'||a::text,'TEST WEB CRM','Altro','risposto','Note commerciali da conservare','Messaggio da conservare',auth.uid()) returning * into orig;
+ select * into w from public.web_leads where id=a;
+ crm_id:=public.web_lead_to_crm(a,w.updated_at,orig.slug,orig.azienda,'Altro',to_jsonb(orig));
+ assert crm_id=orig.id;
+ assert (select stato='risposto' and messaggio_linkedin='Messaggio da conservare' and note like 'Note commerciali da conservare%' from public.crm_leads where id=crm_id),'Existing commercial work erased';
+ assert exists(select 1 from public.web_lead_attivita where lead_id=a and descrizione like 'Collegata al CRM%');
+ assert exists(select 1 from public.crm_attivita where lead_id=crm_id and tipo='nota');
+ perform set_config('request.jwt.claim.sub',gen_random_uuid()::text,true);
+ assert not exists(select 1 from public.web_leads where id=a),'Non-admin read allowed';
+ failed:=false;begin insert into public.web_leads(nome) values('TEST NON ADMIN');exception when insufficient_privilege then failed:=true;end;assert failed,'Non-admin insert allowed';
+ failed:=false;begin perform public.web_lead_intake_config();exception when insufficient_privilege then failed:=true;end;assert failed,'Authenticated user can read webhook secret';
+ perform set_config('request.jwt.claim.sub',claim,true);
+ assert not has_table_privilege('anon','public.web_leads','SELECT');
+ assert not has_function_privilege('anon','public.web_lead_intake_config()','EXECUTE');
+ assert not has_function_privilege('authenticated','public.web_lead_intake_config()','EXECUTE');
+ assert has_function_privilege('service_role','public.web_lead_intake_config()','EXECUTE');
+end $test$;
+reset role;
+do $$ begin assert not has_table_privilege('authenticated','private.web_lead_config','SELECT'); end $$;
+select 'Web lead: duplicati, storico, motivo perso, CRM protetto, RLS e configurazione privata verificati' as esito;
